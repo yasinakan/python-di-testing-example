@@ -1,0 +1,68 @@
+[project]
+name = "input-file-job"
+version = "0.1.0"
+description = "XML input file toplu işleme: test edilebilir Python örneği (DI, fake, contract test)"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+# PEP 735: geliştirme bağımlılıkları (paketle birlikte dağıtılmaz). `uv sync` varsayılan olarak kurar.
+[dependency-groups]
+dev = [
+    "pytest>=9",
+    "pytest-cov>=7",
+    "pytest-randomly>=4",
+    "hypothesis>=6.150",
+    "mypy>=2",
+    "ruff>=0.14",
+]
+
+[tool.uv]
+package = false  # tek modüllük örnek: kurulmaz, testler pythonpath ile bulur
+
+# ---------------------------------------------------------------- pytest 9 (doğal TOML)
+[tool.pytest]
+minversion = "9.0"
+testpaths = ["tests"]
+pythonpath = [".", "tests"]  # "tests": ortak fake'ler için (from fakes import ...)
+strict = true  # bilinmeyen marker/config, xfail-strict vb. hepsi hata
+addopts = [
+    "-q",
+    "--import-mode=importlib",
+    "--cov",
+    "--cov-report=term-missing",
+]
+markers = [
+    "integration: gerçek dosya sistemi/süreç kullanan yavaş testler (tests/integration)",
+    "prod: sadece prod'da kurulu vendor_lib ister; dev'de importorskip ile atlanır",
+]
+
+# ---------------------------------------------------------------- coverage
+[tool.coverage.run]
+branch = true
+source = ["input_file_job"]
+
+[tool.coverage.report]
+fail_under = 100
+show_missing = true
+exclude_also = ['if __name__ == "__main__":']
+
+# ---------------------------------------------------------------- mypy
+[tool.mypy]
+strict = true
+files = ["input_file_job.py", "app.py", "prod_sim", "tests"]
+mypy_path = [".", "tests"]
+
+# vendor_lib sadece prod'da var ve tip bilgisi yok: dev'de "bulunamadı" hatası vermesin
+[[tool.mypy.overrides]]
+module = ["vendor_lib"]
+ignore_missing_imports = true
+
+# ---------------------------------------------------------------- ruff
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "PT"]
+ignore = ["SIM108"]  # öğretici örnekte açık if/else daha okunur
