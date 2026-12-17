@@ -2,10 +2,18 @@
 
 from __future__ import annotations
 
+import pytest
 from fakes import FakeInputFileValidator
 from xml_samples import input_file_xml
 
-from input_file_job import APPROVED, InputFileResult, Outcome, ValidatorError, process_input_file
+from input_file_job import (
+    APPROVED,
+    InputFileResult,
+    Outcome,
+    ValidatorError,
+    ValidatorUnavailableError,
+    process_input_file,
+)
 
 
 def test_valid_draft_input_file_is_changed() -> None:
@@ -49,3 +57,18 @@ def test_bad_xml_is_recorded_not_raised() -> None:
 
     assert result.outcome is Outcome.FAILED
     assert result.detail.startswith("InputFileError: invalid XML")
+
+
+def test_batch_error_is_not_swallowed() -> None:
+    # Batch seviyesi hata item olarak kaydedilmez; yukarı çıkar ki iş dursun
+    with pytest.raises(ValidatorUnavailableError):
+        process_input_file("a.xml", input_file_xml(), FakeInputFileValidator(online=False))
+
+
+def test_programming_error_is_not_swallowed() -> None:
+    class BuggyValidator(FakeInputFileValidator):
+        def is_valid(self, temperature: float, pressure: float) -> bool:
+            raise TypeError("bug")
+
+    with pytest.raises(TypeError, match="bug"):  # FAILED olarak kaydedilip gizlenmez
+        process_input_file("a.xml", input_file_xml(), BuggyValidator())

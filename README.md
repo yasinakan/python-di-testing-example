@@ -21,11 +21,13 @@ Script bir klasördeki **çok sayıda XML input file'ı döngüde** işler. Her 
 2. Bu değerlerle **3rd party kütüphanenin** fonksiyonunu çağır → `True` / `False`.
 3. Sonuca göre XML'deki bir değeri değiştir (`True` ve henüz onaylı değilse `<status>approved</status>`).
 4. Değiştiyse dosyayı **yerinde** (atomik olarak) geri yaz.
-5. InputFile'nin sonucunu **kaydet**: hangi dosya, `CHANGED` / `UNCHANGED` / `FAILED`, neden.
-6. Kütüphane (veya bozuk XML, okunamayan dosya) **hata verirse kaydet ve sonraki input file ile devam et.**
+5. Input file'ın sonucunu **kaydet**: hangi dosya, `CHANGED` / `UNCHANGED` / `FAILED`, neden.
+6. **Item seviyesi** hata (bozuk XML, kütüphanenin o değerleri reddetmesi, okunamayan dosya) → kaydet ve sonraki
+   input file ile devam et. **Batch seviyesi** hata (input klasörü yok, kütüphanenin servisine hiç ulaşılamıyor) →
+   **dur**, o ana kadarki sonuçları raporla (§5.1).
 
 Sonunda bir **özet rapor** basılır: her input file için bir satır + `TOTAL changed=… unchanged=… failed=…`.
-CLI çıkış kodu: `0` hata yok, `1` en az bir `FAILED`, `2` kullanım hatası.
+CLI çıkış kodu: `0` hata yok, `1` en az bir `FAILED`, `2` kullanım hatası, `3` iş durduruldu (batch hatası).
 
 - Gerçek kütüphane (`vendor_lib`) **sadece prod ortamında kurulu**; dev makinesinde yoktur.
   Bu yüzden dev'deki testler onun yerine **DI ile verilen fake'i** kullanır.
@@ -71,7 +73,8 @@ tests/
   unit/test_input_file_core.py    # saf fonksiyonlar: double yok, dosya yok
   unit/test_input_file_job.py     # tek input file işleme: fake ile, dosya yok
   contract/                   # aynı testler: fake'e VE gerçek kütüphaneye karşı
-  integration/                # InputFileJob + gerçek XML dosyaları (tmp_path), döngü ortasında hata
+  integration/                # InputFileJob + run_cli + gerçek XML dosyaları (tmp_path): item/batch hataları,
+                              #   atomik yazma (test_atomic_write.py)
 pyproject.toml                # bağımlılıklar + pytest/coverage/mypy/ruff ayarları
 uv.lock                       # sabitlenmiş sürümler (git'e eklenir)
 skills/python-di-testing/SKILL.md   # bu README'nin yapay zekâ için kural özeti
@@ -111,17 +114,49 @@ DCI'daki (Data, Context, Interaction) ayrımın sade bir Python karşılığı:
                                                 │
                                  vendor_lib.InputFileChecker.check()           değiştiremezsiniz
 
- app.create_job() / app.main()                                              BAĞLAMA + CLI (sadece prod)
+ run_cli (rapor + çıkış kodu, dev'de test edilir) ← app.main() + app.create_job()   BAĞLAMA (sadece prod)
 ```
 
 Önemli tasarım kararları ve nedenleri:
-- **Hata sınırı:** Adapter, vendor'ın **her** hatasını bizim `ValidatorError`'umuza çevirir. `process_input_file` sadece
-  `InputFileError` ve `ValidatorError` yakalar; `_run_one` sadece `OSError` yakalar. Böylece "kaydet ve devam et" davranışı
-  bilinen hatalar için çalışır, programlama hataları (ör. `TypeError`) gizlenmez.
-- **Atomik yazma** (`write_atomically`): önce `.tmp` dosyasına yaz, sonra `os.replace`. Yarıda kesilirse yarım yazılmış input file kalmaz.
-- **İdempotent:** zaten `approved` olan input file'a dokunulmaz; script ikinci kez çalışınca hiçbir şey değişmez.
+- **Protocol sadece gerçek sınırlar için:** Değiştirilebilir olan (dev'de fake, prod'da gerçek) ya da uygulamanın
+  davranışını etkileyen dış sistemler için Protocol yazılır. Küçük, deterministik bir yardımcı kütüphane (ör. bir
+  string/tarih yardımcısı) doğrudan çağrılabilir; sırf kural için soyutlama yazmak gereksiz koddur.
+  Bu projedeki doğrulayıcı hem prod-only hem davranışı belirlediği için Protocol arkasındadır.
 - **XML'i koru:** sadece `<status>` metni değişir; yorumlar ve diğer değerler korunur (kök elemanın dışındaki yorumlar hariç).
 - **Deterministik sıra:** `find_input_files` dosyaları sıralı döner; rapor her koşuda aynı sırada.
+
+### 5.1 Hata politikası: ne yakalanır, ne durdurur
+
+| Hata | Örnek | Tür | Davranış | Neden |
+|---|---|---|---|---|
+| `InputFileError` | Bozuk XML, eksik/sayısal olmayan alan | item | `FAILED` kaydet, devam et | Sadece o dosyayı etkiler |
+| `ValidatorError` | Kütüphane o değerleri reddetti (`vendor_lib.CheckError`) | item | `FAILED` kaydet, devam et | Sadece o dosyayı etkiler |
+| `OSError` (tek dosya) | Dosya okunamadı / yazılamadı | item (**politika**) | `FAILED` kaydet, devam et | Bu projede bilinçli seçim; disk tamamen gittiyse sonraki dosyalar da hata verir ve raporda görünür |
+| `InputDirectoryError` | Input klasörü yok (eksik konfigürasyon gibi) | batch | İşe hiç başlama, çıkış kodu `3` | Devam etmek anlamsız |
+| `ValidatorUnavailableError` | Kütüphanenin servisine/lisansına ulaşılamıyor (`vendor_lib.ServiceUnavailable`) | batch | **Dur**, tamamlananları raporla (`BatchAbortedError`), çıkış kodu `3` | Kalan her dosya aynı hatayı alır; "hepsi FAILED" raporu gerçeği gizler |
+| Diğer her şey | `TypeError`, `AttributeError`, `KeyError` … | programlama hatası | **Yakalanmaz**, yukarı çıkar | Bug'ı vendor/item hatası gibi göstermek onu gizler |
+
+**Kurallar:**
+- Adapter **sadece bilinen** vendor exception'larını yakalar ve uygulamanın tiplerine çevirir (`CheckError` → `ValidatorError`,
+  `ServiceUnavailable` → `ValidatorUnavailableError`). `except Exception` **yazılmaz**: beklenmedik bir `TypeError`
+  "vendor hatası" gibi görünür ve bug gizlenir. Tüm vendor hatalarını normalize etmek gerçekten gerekiyorsa bu,
+  nedeni yazılarak bilinçli bir karar olarak eklenir.
+- Item hataları `ValueError`/`RuntimeError` alt sınıfı, batch hataları `BatchError` alt sınıfıdır. Kontrol katmanı
+  item hatalarını kaydeder; `BatchError`'ı `BatchAbortedError`'a sarıp (tamamlanan sonuçlarla) yukarı fırlatır.
+- Yeni bir hata türü eklerken önce bu tabloya hangi satıra girdiğini yazın, sonra kodu.
+
+### 5.2 Atomik yazma ve idempotency ayrı kavramlardır
+
+**Atomik yazma** (`write_atomically`) "dosya ya eski ya yeni hâlinde olur, asla yarım değil" demektir:
+- Geçici dosya **hedefle aynı klasörde** oluşturulur (`tempfile.mkstemp(dir=hedefin_klasörü)`).
+  `os.replace` sadece aynı dosya sisteminde atomiktir; geçici dosya başka bir diskte olursa başarısız olabilir.
+- Hata olursa geçici dosya **silinir** ve hata yukarı çıkar.
+- **İçerik zaten aynıysa** hedef dosyaya dokunulmaz (değişiklik zamanı korunur, gereksiz yazma yok); fonksiyon `False` döner.
+- `fsync=True` verisi diske zorlar (elektrik kesintisine karşı). Her dosyayı yavaşlattığı için **isteğe bağlı**; varsayılan kapalı.
+
+**Idempotency** "aynı işi ikinci kez çalıştırmak hiçbir şeyi değiştirmez" demektir ve **iş mantığının** özelliğidir:
+`decide_status` zaten `approved` olan dosya için değişiklik üretmez. Atomik yazma bunu kendiliğinden sağlamaz;
+bu yüzden ayrı test edilir (`test_second_run_changes_nothing`).
 
 ## 6. Fake kuralları (gMock tarzı beklenti YOK)
 
@@ -134,6 +169,8 @@ Fake, gerçeğin basit ama **çalışan** bir kopyasıdır.
 2. **`answers` sözlüğü:** belirli bir girdi için belirli cevap veya exception.
    `FakeInputFileValidator(answers={(150.0, 7.0): ValidatorError("license expired")})` → sadece o input file'da hata.
    Böylece "döngünün ortasında hata" senaryosu tek satırla kurulur.
+3. **`online=False`:** gerçek kütüphanenin servisine ulaşılamaması gibi her çağrıda `ValidatorUnavailableError` (batch hatası).
+   Gerçek tarafta karşılığı `vendor_lib.ServiceUnavailable`; aynı olduğunu yine contract testler kanıtlar.
 
 Başka bir kütüphane için aynı fikir: bir **XML parser** fake'i, kendisine verilen XML girdisi için o girdiye karşılık
 gelen değeri döner (`{xml_metni: sonuç}` sözlüğü veya basit, çalışan mantık).
@@ -145,10 +182,18 @@ Test, "fonksiyon şu argümanla bir kez çağrıldı mı?" diye değil, "**bu gi
 - Fake ile testler **sonuca ve duruma** bakar (rapor satırları, diskteki dosyanın içeriği), bu yüzden refactor'a dayanıklıdır.
 - Fake'in riski gerçekten uzaklaşmasıdır; bunu **contract testler** önler.
 
-**İzin verilen istisnalar:**
-- `unittest.mock` **sadece 3rd party sınırında**, adapter'ın vendor'a doğru delege ettiğini ve hatayı çevirdiğini
-  kanıtlamak için, **her zaman `create_autospec`** ile (vendor API'si değişirse mock da kırılsın diye).
-- Bir senaryo için farklı davranış gerekiyorsa `answers` kullanılır ya da fake **alt sınıfla türetilir**.
+**Mock ne zaman kullanılır:**
+Varsayılan **fake + sonuç/durum testidir**. Mock (`unittest.mock`) **etkileşimin kendisi önemli olduğunda** kullanılır:
+- Vendor fonksiyonuna **doğru parametrelerin** gitmesi (adapter testi: `assert_called_once_with(180.0, 5.0)`).
+- Hangi vendor hatasının hangi uygulama hatasına çevrildiği (`side_effect = vendor_lib.CheckError(...)`).
+- Retry mekanizması (kaç kez denendi), çağrı **sırası**, hata durumunda **hangi** API'nin çağrıldığı.
+
+Mock kullanırken:
+- Mümkünse `create_autospec(VendorSınıfı, instance=True)` (veya fonksiyon için `create_autospec(fonksiyon)`):
+  vendor API'si değişirse mock da kırılır. Her vendor API'si klasik bir sınıf değildir (modül fonksiyonları, dinamik
+  nesneler); autospec yapılamıyorsa `Mock(spec=...)` ya da küçük elle yazılmış bir stub kullanın.
+- Sonuç üzerinden doğrulanabilecek şeyi etkileşimle doğrulamayın.
+- Bir senaryo için farklı davranış gerekiyorsa önce `answers` ya da fake'i **alt sınıfla türetmeyi** deneyin.
 - `@patch` birinci yöntem değildir; sadece değiştiremediğiniz ve enjekte edemediğiniz kod için, `autospec=True` ile.
 
 ## 7. Test türleri: ne, nerede, neden
@@ -156,10 +201,10 @@ Test, "fonksiyon şu argümanla bir kez çağrıldı mı?" diye değil, "**bu gi
 | Tür | Klasör / marker | Neyi test eder | Double | Neden var |
 |---|---|---|---|---|
 | **Unit: algoritma** | `tests/unit/test_input_file_core.py` | `parse_input_file`, `decide_status`, `set_status`, rapor | Yok | İş kurallarının tamamı burada; en hızlı ve en ayrıntılı geri bildirim |
-| **Unit: tek input file** | `tests/unit/test_input_file_job.py` | `process_input_file`: değişti / değişmedi / hata kaydedildi | Fake | Karar + hata yakalama akışı, dosya olmadan |
+| **Unit: tek input file** | `tests/unit/test_input_file_job.py` | `process_input_file`: değişti / değişmedi / item hatası kaydedildi; batch ve programlama hataları **yutulmadı** | Fake | Karar + hata politikası, dosya olmadan |
 | **Contract** | `tests/contract/` | **Aynı** kurallar fake'te **ve** gerçek kütüphanede | Fake + gerçek | Fake'in varsayımlarının gerçekle aynı olduğunu kanıtlar ("verified fake") |
-| **Adapter sınırı** | `tests/contract/` + `prod` | Adapter doğru vendor metodunu çağırıyor ve hatayı çeviriyor mu | `create_autospec` | Vendor API'si (isim/imza) değişirse burada kırılır |
-| **Entegrasyon** | `tests/integration/`, `integration` marker'ı | `InputFileJob` + **gerçek XML dosyaları** (`tmp_path`): karışık toplu iş, döngü ortasında hata, okunamayan dosya, ikinci koşu | Dev: fake. Prod: gerçek | Döngü + dosya okuma/yazma birlikte doğru mu, sadece değişen dosyalar mı yazıldı |
+| **Adapter sınırı** | `tests/contract/` + `prod` | Doğru vendor metodu + argüman; bilinen hatalar çevriliyor; bilinmeyen hata (`TypeError`) **çevrilmiyor** | `create_autospec` (etkileşim testi) | Vendor API'si değişirse ya da hata eşlemesi bozulursa burada kırılır |
+| **Entegrasyon** | `tests/integration/`, `integration` marker'ı | `InputFileJob` + `run_cli` + **gerçek XML dosyaları** (`tmp_path`): döngü ortasında item hatası (devam), batch hatası (dur), olmayan klasör, ikinci koşu, çıkış kodları; `write_atomically` (temizlik, aynı içerik, fsync) | Dev: fake. Prod: gerçek | Döngü + dosya okuma/yazma + hata politikası birlikte doğru mu |
 | **Prod** | `prod` marker'ı + `pytest.importorskip("vendor_lib")` | Gerçek kütüphaneyle contract + uçtan uca CLI | Yok | Dev'de otomatik SKIPPED, prod'da çalışır |
 | **Sistem** | *bu depoda yok* | Tüm sistem | – | Robot Framework ile ayrıca yapılır |
 
@@ -175,7 +220,8 @@ Dosya sistemine dokunurlar ve daha yavaştırlar. Ayrı tutmak `pytest -m "not i
 `pytest -m integration` ile seçici koşuyu mümkün kılar. **Az sayıda** tutulur: kritik akış başına bir mutlu yol
 + birkaç hata senaryosu. Ayrıntılı kural testleri unit katmanındadır.
 Entegrasyon testinde **kontrol edilenler:** her input file'ın sonucu, **sadece `CHANGED` dosyaların** diskte değiştiği
-(diğerleri bayt bayt aynı), hatadan **sonraki** input file'ların de işlendiği, geride `.tmp` kalmadığı, ikinci koşunun hiçbir şey değiştirmediği.
+(diğerleri bayt bayt aynı), item hatasından **sonraki** input file'ların da işlendiği, batch hatasında **durulduğu** ve sonraki
+dosyalara dokunulmadığı, geride `.tmp` kalmadığı, ikinci koşunun hiçbir şey değiştirmediği.
 
 **Hypothesis (property-based) nerede:**
 - Algoritmada: "`set_status` sonrası status yeni değer olur, diğer değerler aynen kalır" (rastgele sıcaklık/basınç/status ile).
@@ -191,6 +237,7 @@ Hypothesis yüzlerce girdi (sınır değerler dahil) üretir; bozan girdiyi en k
 3. `mypy` için `[[tool.mypy.overrides]] module = ["vendor_lib"] ignore_missing_imports = true`.
    Vendor'dan gelen `Any` değer tipli bir değişkene atanarak döndürülür (`result: bool = self._checker.check(...)`).
 4. Coverage eşiği (%100) **dev'de** `input_file_job.py` için uygulanır; `app.py` prod testleriyle doğrulanır (simülasyonla da %100).
+   CLI mantığı (`run_cli`: rapor, çıkış kodları) bu yüzden `input_file_job.py`'dedir; `app.main` sadece argv + gerçek job verir.
 5. `prod_sim/` sadece öğretim ve deneme içindir; gerçek projede kütüphane prod ortamında kuruludur.
 
 ## 9. İş akışı: yeni bir özellik / yeni bir 3rd party çağrısı eklerken
@@ -201,17 +248,22 @@ Adımları **sırayla** uygulayın:
 2. **Algoritmayı saf fonksiyon olarak yaz** (`input_file_job.py` algoritma bölümü). I/O yok, durum yok.
    → `tests/unit/test_input_file_core.py`'ye parametrize testler (sınır değerler + hatalı girdi). Değişmez bir kural varsa Hypothesis.
 3. **Yeni bir dış bağımlılık mı var?**
-   1. Kendi isimlerinle bir `Protocol` tanımla; hata durumları için **kendi** exception tipini tanımla.
-   2. Adapter yaz: sadece vendor çağrısı + isim/hata çevirisi, iş mantığı yok. Protocol'ü açıkça miras alsın.
+   1. Değiştirilebilir ya da davranışı etkileyen bir sınırsa (§5) kendi isimlerinle bir `Protocol` tanımla.
+      Vendor hatalarını hangi uygulama hatalarına çevireceğine karar ver ve §5.1 tablosuna ekle (item mı, batch mı?).
+      Küçük, deterministik bir yardımcıysa Protocol yazma, doğrudan kullan.
+   2. Adapter yaz: sadece vendor çağrısı + isim çevirisi + **bilinen** vendor hatalarının çevirisi. İş mantığı ve
+      `except Exception` yok. Protocol'ü açıkça miras alsın.
       Kütüphane sadece prod'daysa adapter `app.py`'ye gider (§8).
    3. `tests/fakes.py`'ye **girdiye göre cevap veren** fake ekle (basit çalışan mantık + `answers` sözlüğü).
    4. `tests/contract/` altına fixture parametreli contract testleri yaz (fake + gerçek; gerçek prod-only ise `prod` marker'ı).
-   5. Adapter için **bir** `create_autospec` testi: doğru metoda doğru argüman + vendor hatası bizim hatamıza çevriliyor mu.
-4. **Kontrol katmanını güncelle:** yeni port constructor'dan enjekte edilir. Yakalanacak hatalar **sadece bizim**
-   exception tiplerimiz ve `OSError`'dır. → `tests/unit/test_input_file_job.py`'de fake ile, **sonuca** bakan testler.
+   5. Adapter için `create_autospec` ile etkileşim testleri: doğru metoda doğru argüman, her bilinen vendor hatası doğru
+      uygulama hatasına çevriliyor, bilinmeyen hata (`TypeError`) çevrilmeden yukarı çıkıyor.
+4. **Kontrol katmanını güncelle:** yeni port constructor'dan enjekte edilir. Item hataları kaydedilir, `BatchError`
+   yukarı çıkar, başka hiçbir şey yakalanmaz (§5.1). → `tests/unit/test_input_file_job.py`'de fake ile, **sonuca** bakan
+   testler + batch/programlama hatasının yutulmadığını gösteren testler.
 5. **Factory'yi güncelle** (`app.create_job()`): gerçek adapter'ı bağla.
 6. **Entegrasyon:** dosya okuma/yazma veya döngü davranışı değiştiyse `tests/integration/`'a gerçek dosyalarla
-   bir mutlu yol + hata senaryosu ekle.
+   bir mutlu yol + item hatası (devam) + batch hatası (dur) senaryosu ekle.
 7. **Doğrula:** `uv run pytest` (coverage %100), `uv run mypy`, `uv run ruff check`, `uv run ruff format`.
    Prod'da veya simülasyonda `pytest -m prod --no-cov`.
 
@@ -224,25 +276,35 @@ Adımları **sırayla** uygulayın:
 | `--import-mode=importlib` | Test modüllerini `sys.path`'e dokunmadan yükler | Yeni projeler için pytest'in önerisi |
 | `pythonpath = [".", "tests"]` | `input_file_job`, `fakes`, `xml_samples` import edilebilir | Fake'ler ve örnek veriler testlerde ortak |
 | `markers` (`integration`, `prod`) | Test gruplarını seçmeye yarar | Hızlı/yavaş ve dev/prod ayrımı |
-| **pytest-cov** + `branch = true`, `fail_under = 100` | Satır **ve** dal kapsamı; düşerse koşu başarısız | Test edilmemiş karar dalı kalmaz |
+| **pytest-cov** + `branch = true`, `fail_under = 100` | Satır **ve** dal kapsamı; düşerse koşu başarısız | Test edilmemiş karar dalı kalmaz (ama bkz. §10.1) |
 | **pytest-randomly** | Test sırasını her koşuda karıştırır (`--randomly-seed=last` ile tekrar) | Testler arası gizli bağımlılığı yakalar |
 | **Hypothesis** | Property-based test | Elle düşünülmeyen sınır girdilerini bulur |
 | **mypy 2** `strict` | Statik tip kontrolü | Protocol uyumunu derleme zamanındaki gibi doğrular |
 | **ruff** (`PT` kuralları dahil) | Lint + format | Tek, hızlı araç; pytest stilini de denetler |
 | **uv** + `[dependency-groups]` + `uv.lock` | Kurulum ve sürüm sabitleme | Tek komut, herkeste aynı sürümler (PEP 735) |
 
+### 10.1 Coverage: hedef %100, amaç anlamlı davranış
+
+%100 branch coverage hedefi korunur, çünkü bu küçük kod tabanında test edilmemiş her dal bir karardır.
+Ancak %100 **kalite garantisi değildir**: amaç, satırları "çalıştırmak" değil **anlamlı davranışları** (karar, hata
+politikası, dosyaya etkisi) doğrulamaktır. Sadece coverage için yazılmış, hiçbir şey kanıtlamayan test yazılmaz.
+
+Test etmenin maliyeti kazancından büyükse (savunma amaçlı kod, platforma özgü kod, ince vendor wrapper'ları,
+pratikte oluşturulamayan hata yolları) satır `# pragma: no cover` ile işaretlenebilir, **şartı**: aynı satıra nedenini yazmak.
+`# pragma: no cover  # Windows'a özgü; CI'da Windows yok` gibi. Nedensiz `pragma` kabul edilmez.
+
 ## 11. Bilerek kullanılmayanlar
 
-- **gMock tarzı test başına beklentiler** (her yerde `MagicMock` + `assert_called_*`): uygulama detayına bağlar (§6).
+- **Varsayılan olarak mock** (her yerde `MagicMock` + `assert_called_*`): uygulama detayına bağlar. Mock sadece etkileşimin kendisi önemliyken (§6).
 - **Algoritmalar için sınıf hiyerarşisi** (strategy/visitor vb.): saf fonksiyonlar daha az kodla aynı işi yapar (§4).
 - **DI container** (dishka, dependency-injector vb.): script ölçeğinde elle yazılmış `create_job()` daha basit.
 - **`@patch` birinci yöntem olarak**: string yola ve iç implementasyona bağlı, refactor'da kırılır.
-- **`except Exception` kontrol katmanında**: programlama hatalarını gizler; geniş yakalama sadece adapter'da, çeviri için.
+- **`except Exception`** (adapter dahil): programlama hatalarını vendor/item hatası gibi gösterip gizler (§5.1).
 - **Çok sayıda entegrasyon testi**: yavaş ve kırılgan; sistem seviyesi zaten Robot Framework'te.
 - **lxml / defusedxml**: kendi input file'larımız için standart `xml.etree` yeterli. XML güvenilmeyen bir kaynaktan
   geliyorsa `defusedxml` kullanın.
 
-## 12. gmock → unittest.mock eşlemesi (sadece 3rd party sınırında)
+## 12. gmock → unittest.mock eşlemesi (etkileşim testleri için)
 
 | gmock | Python |
 |---|---|
@@ -260,3 +322,4 @@ Adımları **sırayla** uygulayın:
 - pytest Good Integration Practices (importlib import modu, strict mod): https://docs.pytest.org/goodpractices.html
 - Hypothesis: https://hypothesis.works/
 - PEP 735, dependency groups: https://peps.python.org/pep-0735/
+- Python `os.replace` (aynı dosya sisteminde atomik): https://docs.python.org/3/library/os.html#os.replace

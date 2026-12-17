@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-from input_file_job import InputFileValidator, ValidatorError
+from input_file_job import InputFileValidator, ValidatorError, ValidatorUnavailableError
 
 Answer = bool | Exception
 
@@ -19,10 +19,15 @@ Answer = bool | Exception
 class FakeInputFileValidator(InputFileValidator):  # açık miras → mypy uyumu doğrular
     MIN_TEMP, MAX_TEMP, MAX_PRESSURE = 100.0, 250.0, 10.0
 
-    def __init__(self, answers: Mapping[tuple[float, float], Answer] | None = None) -> None:
+    def __init__(
+        self, answers: Mapping[tuple[float, float], Answer] | None = None, *, online: bool = True
+    ) -> None:
         self._answers = dict(answers or {})
+        self._online = online  # False: gerçek kütüphanenin servise ulaşamaması gibi davranır
 
     def is_valid(self, temperature: float, pressure: float) -> bool:
+        if not self._online:
+            raise ValidatorUnavailableError("license server unreachable")
         answer = self._answers.get((temperature, pressure))
         if isinstance(answer, Exception):
             raise answer

@@ -14,7 +14,19 @@ import pytest
 from fakes import FakeInputFileValidator
 from xml_samples import input_file_xml
 
-from input_file_job import APPROVED, InputFileJob, Outcome, ValidatorError, find_input_files
+from input_file_job import (
+    APPROVED,
+    EXIT_ABORTED,
+    EXIT_ITEMS_FAILED,
+    BatchAbortedError,
+    InputDirectoryError,
+    InputFileJob,
+    Outcome,
+    ValidatorError,
+    ValidatorUnavailableError,
+    find_input_files,
+    run_cli,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -77,6 +89,59 @@ def test_unreadable_file_is_recorded_and_loop_continues(input_files: Path) -> No
 
     assert [r.outcome for r in results] == [Outcome.FAILED, Outcome.CHANGED]
     assert results[0].detail.startswith("FileNotFoundError")
+
+
+# ================================================================ batch seviyesi hatalar: DUR
+def test_unreachable_validator_stops_batch_and_keeps_completed_results(input_files: Path) -> None:
+    # 2. dosyada servis bağlantısı kopuyor: devam etmek anlamsız → iş durur
+    unreachable = ValidatorUnavailableError("license server unreachable")
+    validator = FakeInputFileValidator(answers={(150.0, 7.0): unreachable})
+    before = {p.name: p.read_bytes() for p in input_files.iterdir()}
+
+    with pytest.raises(BatchAbortedError) as info:
+        InputFileJob(validator).run(find_input_files(input_files))
+
+    assert [Path(r.path).name for r in info.value.completed] == ["01_valid.xml"]
+    assert info.value.cause is unreachable
+    changed = {p.name for p in input_files.iterdir() if p.read_bytes() != before[p.name]}
+    assert changed == {"01_valid.xml"}  # durmadan önce işlenen yazıldı, sonrakilere dokunulmadı
+
+
+def test_missing_input_directory_stops_before_processing(tmp_path: Path) -> None:
+    with pytest.raises(InputDirectoryError):
+        find_input_files(tmp_path / "yok")
+
+
+# ================================================================ CLI (dev: fake ile)
+def test_cli_reports_every_file_and_exits_1_when_items_failed(
+    input_files: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    validator = FakeInputFileValidator(answers={(150.0, 7.0): ValidatorError("license expired")})
+
+    assert run_cli(input_files, InputFileJob(validator)) == EXIT_ITEMS_FAILED
+
+    report = capsys.readouterr().out.splitlines()
+    assert len(report) == 7  # 6 input file + özet
+    assert report[-1] == "TOTAL\tchanged=2\tunchanged=2\tfailed=2"
+
+
+def test_cli_prints_partial_report_and_exits_3_when_aborted(
+    input_files: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    job = InputFileJob(FakeInputFileValidator(online=False))
+
+    assert run_cli(input_files, job) == EXIT_ABORTED
+
+    out, err = capsys.readouterr()
+    assert out == "TOTAL\tchanged=0\tunchanged=0\tfailed=0\n"
+    assert err.startswith("ABORTED: license server unreachable")
+
+
+def test_cli_exits_3_when_directory_missing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert run_cli(tmp_path / "yok", InputFileJob(FakeInputFileValidator())) == EXIT_ABORTED
+    assert "input directory not found" in capsys.readouterr().err
 
 
 # ================================================================ prod: gerçek kütüphane

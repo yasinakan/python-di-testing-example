@@ -13,7 +13,7 @@ from fakes import FakeInputFileValidator
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
-from input_file_job import InputFileValidator, ValidatorError
+from input_file_job import InputFileValidator, ValidatorError, ValidatorUnavailableError
 
 
 @pytest.fixture(params=["fake", pytest.param("vendor", marks=pytest.mark.prod)])
@@ -43,9 +43,24 @@ def test_known_inputs(
     assert validator.is_valid(temperature, pressure) is expected
 
 
-def test_negative_pressure_raises_our_error(validator: InputFileValidator) -> None:
+def test_negative_pressure_raises_item_error(validator: InputFileValidator) -> None:
     with pytest.raises(ValidatorError):
         validator.is_valid(180.0, -1.0)
+
+
+@pytest.fixture(params=["fake", pytest.param("vendor", marks=pytest.mark.prod)])
+def offline_validator(request: pytest.FixtureRequest) -> InputFileValidator:
+    if request.param == "fake":
+        return FakeInputFileValidator(online=False)
+    vendor_lib = pytest.importorskip("vendor_lib", reason="vendor_lib sadece prod'da kurulu")
+    from app import VendorInputFileValidator
+
+    return VendorInputFileValidator(vendor_lib.InputFileChecker(online=False))
+
+
+def test_unreachable_service_raises_batch_error(offline_validator: InputFileValidator) -> None:
+    with pytest.raises(ValidatorUnavailableError):
+        offline_validator.is_valid(180.0, 5.0)
 
 
 @settings(suppress_health_check=[HealthCheck.function_scoped_fixture])
@@ -62,9 +77,11 @@ def test_deterministic_bool(
     assert validator.is_valid(temperature, pressure) is first
 
 
-# ================================================================ prod adapter sınırı: autospec
+# ================================================================ prod adapter sınırı: mock
+# Burada mock kullanılır çünkü test edilen şey ETKİLEŞİMİN kendisi: doğru vendor metodu,
+# doğru argümanlar ve hangi vendor hatasının hangi bizim hatamıza çevrildiği.
 @pytest.mark.prod
-def test_adapter_delegates_and_translates_errors() -> None:
+def test_adapter_delegates_with_same_arguments() -> None:
     vendor_lib = pytest.importorskip("vendor_lib", reason="vendor_lib sadece prod'da kurulu")
     from unittest.mock import create_autospec
 
@@ -72,11 +89,40 @@ def test_adapter_delegates_and_translates_errors() -> None:
 
     checker = create_autospec(vendor_lib.InputFileChecker, instance=True)
     checker.check.return_value = True
-    adapter = VendorInputFileValidator(checker)
 
-    assert adapter.is_valid(180.0, 5.0) is True
+    assert VendorInputFileValidator(checker).is_valid(180.0, 5.0) is True
     checker.check.assert_called_once_with(180.0, 5.0)
 
-    checker.check.side_effect = vendor_lib.CheckError("boom")
-    with pytest.raises(ValidatorError, match="boom"):
-        adapter.is_valid(1.0, 1.0)
+
+@pytest.mark.prod
+@pytest.mark.parametrize(
+    ("vendor_error", "our_error"),
+    [("CheckError", ValidatorError), ("ServiceUnavailable", ValidatorUnavailableError)],
+)
+def test_adapter_translates_known_vendor_errors(
+    vendor_error: str, our_error: type[Exception]
+) -> None:
+    vendor_lib = pytest.importorskip("vendor_lib", reason="vendor_lib sadece prod'da kurulu")
+    from unittest.mock import create_autospec
+
+    from app import VendorInputFileValidator
+
+    checker = create_autospec(vendor_lib.InputFileChecker, instance=True)
+    checker.check.side_effect = getattr(vendor_lib, vendor_error)("boom")
+
+    with pytest.raises(our_error, match="boom"):
+        VendorInputFileValidator(checker).is_valid(1.0, 1.0)
+
+
+@pytest.mark.prod
+def test_adapter_does_not_hide_programming_errors() -> None:
+    vendor_lib = pytest.importorskip("vendor_lib", reason="vendor_lib sadece prod'da kurulu")
+    from unittest.mock import create_autospec
+
+    from app import VendorInputFileValidator
+
+    checker = create_autospec(vendor_lib.InputFileChecker, instance=True)
+    checker.check.side_effect = TypeError("bug")
+
+    with pytest.raises(TypeError, match="bug"):  # ValidatorError'a ÇEVRİLMEZ
+        VendorInputFileValidator(checker).is_valid(1.0, 1.0)
