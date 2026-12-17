@@ -14,13 +14,18 @@ Yapı (DCI'dan esinlenerek):
   KONTROL     : InputFileJob (imperative shell), bağımlılıkları constructor'dan alır,
                 döngü + dosya I/O
 
+Çıktılar: rapor (stdout) + çıkış kodu = sözleşme (Robot Framework bunlara bakar).
+Log (logging, stderr) = teşhis; her input file için tek satır, formatı sözleşme DEĞİLDİR.
+
 Bu modül prod-only `vendor_lib`'i İMPORT ETMEZ; dev'de ve testlerde her zaman yüklenir.
 Gerçek adapter + factory + CLI: app.py. Detaylar: README.md.
 """
 
 from __future__ import annotations
 
+import logging
 import os
+import re
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
@@ -29,10 +34,12 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Protocol
+from xml.parsers import expat
+
+logger = logging.getLogger(__name__)  # yapılandırma (handler/format) SADECE app.py'de
 
 # ================================================================ 1. DATA (frozen dataclass)
 APPROVED = "approved"
-XML_DECLARATION = '<?xml version="1.0" encoding="utf-8"?>\n'
 
 
 class Outcome(Enum):
@@ -107,12 +114,69 @@ class BatchAbortedError(BatchError):
 
 
 # ============================================================ 2. ALGORİTMALAR (saf fonksiyonlar)
-def _parse_root(xml: str) -> ET.Element:
-    parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True))  # yorumlar korunur
+# XML kuralları (README §5.3):
+# - Parser: sadece stdlib ElementTree (ek bağımlılık yok). DOCTYPE/entity tanımı içeren dosya
+#   reddedilir (input file'ların DTD'ye ihtiyacı yok; billion laughs/XXE kapıları kapalı).
+# - Encoding: sadece UTF-8 (BOM'lu veya BOM'suz). Bayt → metin çevirisi decode_input_file'da.
+# - Yazarken: kökten önceki her şey (BOM, XML bildirimi, yorumlar) ve kökten sonraki her şey
+#   AYNEN korunur; satır sonu stili (CRLF/LF) korunur. Kökün içi ElementTree ile yeniden
+#   yazılır: yorumlar ve metinler korunur, ama tırnak stili, `<a></a>` → `<a />`, entity/
+#   karakter referansları gibi biçim detayları normalize edilebilir.
+_DECLARED_ENCODING = re.compile(r"""\A\ufeff?<\?xml[^>]*?encoding\s*=\s*["']([^"']+)["']""")
+_PROLOG = re.compile(r"\ufeff?(?:\s+|<\?.*?\?>|<!--.*?-->)*", re.DOTALL)
+
+
+def decode_input_file(data: bytes) -> str:
+    """Dosya baytlarını metne çevirir. UTF-8 değilse InputFileError (item hatası).
+
+    BOM metinde kalır ve set_status onu korur. Satır sonları çevrilmez (read_text'in aksine).
+    """
     try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise InputFileError(f"not UTF-8: {exc.reason} at byte {exc.start}") from exc
+    declared = _DECLARED_ENCODING.match(text)
+    if declared and declared.group(1).lower().replace("_", "-") not in ("utf-8", "utf8"):
+        raise InputFileError(f"unsupported encoding: {declared.group(1)} (only UTF-8)")
+    return text
+
+
+class _ForbiddenXMLError(ValueError):
+    """Ön kontrol handler'larından fırlatılır; _parse_root bunu InputFileError'a çevirir."""
+
+
+def _forbid_doctype(name: str, *_: object) -> None:
+    raise _ForbiddenXMLError(f"DOCTYPE {name!r} is not allowed")
+
+
+def _reject_dtd(xml: str) -> None:
+    """DTD/entity yasağı, sadece stdlib ile (defusedxml'in forbid_dtd'sinin karşılığı).
+
+    Gerçek bir DOCTYPE metinde mutlaka `<!DOCTYPE` olarak geçer; yoksa hiçbir maliyet yok.
+    Geçiyorsa (yorumun içinde de olabilir) ayrı bir expat parser'ı karar verir: DOCTYPE'ı gördüğü
+    anda, entity'ler açılmadan ÖNCE handler çağrılır ve fırlatılan exception ayrıştırmayı durdurur.
+    Entity tanımı sadece DOCTYPE içinde yapılabildiği için bu tek kilit entity'leri de kapatır.
+    (ElementTree'nin C parser'ı expat handler'larına erişim vermez; bu yüzden ayrı ön kontrol.)
+    """
+    if "<!DOCTYPE" not in xml:
+        return
+    checker = expat.ParserCreate()
+    checker.StartDoctypeDeclHandler = _forbid_doctype
+    try:
+        checker.Parse(xml, True)
+    except expat.ExpatError as exc:
+        raise InputFileError(f"invalid XML: {exc}") from exc
+
+
+def _parse_root(xml: str) -> ET.Element:
+    parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True))  # iç yorumlar korunur
+    try:
+        _reject_dtd(xml)
         return ET.fromstring(xml, parser=parser)
     except ET.ParseError as exc:
         raise InputFileError(f"invalid XML: {exc}") from exc
+    except _ForbiddenXMLError as exc:
+        raise InputFileError(f"forbidden XML construct: {exc}") from exc
 
 
 def _required_text(root: ET.Element, tag: str) -> str:
@@ -152,15 +216,25 @@ def decide_status(values: InputFileValues, is_valid: bool) -> str | None:
 
 
 def set_status(xml: str, new_status: str) -> str:
-    """<status> metni değiştirilmiş yeni XML metni. Diğer her şey (yorumlar dahil) korunur."""
+    """<status> metni değiştirilmiş yeni XML metni.
+
+    Kökten önceki/sonraki metin aynen, satır sonu stili korunur (kurallar: yukarıdaki not).
+    """
+    # Bilerek ikinci parse (parse_input_file de parse etti): profil okuma örneği, README §7.2
     root = _parse_root(xml)
     status = root.find("status")
     if status is None:
         raise InputFileError("missing <status>")
     status.text = new_status
-    body = ET.tostring(root, encoding="unicode")
-    prefix = XML_DECLARATION if xml.lstrip().startswith("<?xml") else ""
-    return prefix + body + ("\n" if xml.endswith("\n") else "")
+    prolog_match = _PROLOG.match(xml)
+    assert prolog_match is not None  # desen boş eşleşmeye izin verir, match hep başarılı
+    prolog = prolog_match.group(0)
+    # Parse başarılı ve <status> çocuğu var → kök kapanış etiketiyle biter.
+    root_end = xml.index(">", xml.rindex(f"</{root.tag}")) + 1
+    body = ET.tostring(root, encoding="unicode")  # parser satır sonlarını \n'e çevirmiştir
+    if "\r\n" in xml:
+        body = body.replace("\n", "\r\n")
+    return prolog + body + xml[root_end:]
 
 
 def summarize(results: Sequence[InputFileResult]) -> Summary:
@@ -243,22 +317,42 @@ class InputFileJob:
         results: list[InputFileResult] = []
         for path in paths:
             try:
-                results.append(self._run_one(path))
+                result = self._run_one(path)
             except BatchError as exc:
+                logger.error("batch aborted after %d input files: %s", len(results), exc)
                 raise BatchAbortedError(exc, results) from exc
+            _log_result(result)
+            results.append(result)
         return results
 
     def _run_one(self, path: Path) -> InputFileResult:
-        # Politika: okunamayan/yazılamayan tek dosya (OSError) item hatasıdır, diğerleri etkilenmez.
+        # Politika: okunamayan/yazılamayan (OSError) ya da UTF-8 olmayan (InputFileError) tek
+        # dosya item hatasıdır, diğerleri etkilenmez.
         try:
-            result, new_xml = process_input_file(
-                str(path), path.read_text(encoding="utf-8"), self._validator
-            )
+            xml = decode_input_file(path.read_bytes())
+            result, new_xml = process_input_file(str(path), xml, self._validator)
             if new_xml is not None:
                 write_atomically(path, new_xml)
-        except OSError as exc:
+        except (OSError, InputFileError) as exc:
             return InputFileResult(str(path), Outcome.FAILED, f"{type(exc).__name__}: {exc}")
         return result
+
+
+def _log_result(result: InputFileResult) -> None:
+    """Her input file için TEK yapılandırılmış log satırı. FAILED → WARNING, diğerleri INFO.
+
+    `extra` alanları log toplayıcıda (JSON formatter vb.) filtrelemek için; testler caplog
+    ile bunlara bakar, mesaj metnine değil.
+    """
+    level = logging.WARNING if result.outcome is Outcome.FAILED else logging.INFO
+    logger.log(
+        level,
+        "input_file outcome=%s path=%s detail=%s",
+        result.outcome.value,
+        result.path,
+        result.detail,
+        extra={"input_file": result.path, "outcome": result.outcome.value},
+    )
 
 
 def find_input_files(directory: Path) -> list[Path]:
@@ -276,7 +370,11 @@ EXIT_OK, EXIT_ITEMS_FAILED, EXIT_USAGE, EXIT_ABORTED = 0, 1, 2, 3
 
 
 def run_cli(directory: Path, job: InputFileJob) -> int:
-    """Raporu stdout'a basar, çıkış kodunu döner. app.main sadece argv + gerçek job verir."""
+    """Raporu stdout'a basar, çıkış kodunu döner. app.main sadece argv + gerçek job verir.
+
+    `print` burada bilerek kullanılır: rapor programın ÇIKTISIDIR (Robot'un okuduğu sözleşme),
+    log değildir. Teşhis bilgisi logger ile gider.
+    """
     try:
         results = job.run(find_input_files(directory))
     except BatchAbortedError as exc:

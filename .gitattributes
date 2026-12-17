@@ -1,0 +1,2 @@
+# Golden test verileri bayt bayt karşılaştırılır: git satır sonlarını değiştirmesin
+tests/data/** -text

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="ISO-8859-1"?>
+<input_file name="R-1">
+  <!-- ölçüm: café -->
+  <temperature>180</temperature>
+  <pressure>5</pressure>
+  <status>draft</status>
+</input_file>

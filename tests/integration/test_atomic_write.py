@@ -6,6 +6,7 @@ test_input_file_integration.py::test_second_run_changes_nothing
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -28,6 +29,28 @@ def test_replaces_content_and_leaves_no_temp_file(tmp_path: Path, fsync: bool) -
 
     assert target.read_text(encoding="utf-8") == "yeni"
     assert leftovers(tmp_path) == []
+
+
+def test_temp_file_is_created_next_to_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # os.replace sadece AYNI dosya sisteminde atomik: geçici dosya hedefle aynı klasörde olmalı.
+    # mutmut bulgusu: `mkstemp(dir=None)` mutantı (sistem /tmp'i) önceki testlerden sağ çıkıyordu.
+    # Tek, dar seam (kural 34): os.replace'in kaynağını gözlemleyip gerçeğini çağırıyoruz.
+    real_replace = os.replace
+    sources: list[Path] = []
+
+    def spy(src: str, dst: Path) -> None:
+        sources.append(Path(src))
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", spy)
+    target = tmp_path / "sub" / "a.xml"
+    target.parent.mkdir()
+
+    write_atomically(target, "yeni")
+
+    assert [s.parent for s in sources] == [target.parent]
 
 
 def test_creates_missing_file(tmp_path: Path) -> None:

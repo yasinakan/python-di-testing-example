@@ -36,6 +36,14 @@ def validator(request: pytest.FixtureRequest) -> InputFileValidator:
         (250.1, 5.0, False),
         (180.0, 10.1, False),
     ],
+    ids=[
+        "normal-gecerli",
+        "alt-sinirlar-dahil",
+        "ust-sicaklik-siniri-dahil",
+        "sicaklik-cok-dusuk",
+        "sicaklik-cok-yuksek",
+        "basinc-cok-yuksek",
+    ],
 )
 def test_known_inputs(
     validator: InputFileValidator, temperature: float, pressure: float, expected: bool
@@ -87,10 +95,13 @@ def test_adapter_delegates_with_same_arguments() -> None:
 
     from app import VendorInputFileValidator
 
-    checker = create_autospec(vendor_lib.InputFileChecker, instance=True)
-    checker.check.return_value = True
+    checker = create_autospec(vendor_lib.InputFileChecker, instance=True, spec_set=True)
 
-    assert VendorInputFileValidator(checker).is_valid(180.0, 5.0) is True
+    VendorInputFileValidator(checker).is_valid(180.0, 5.0)
+
+    # Sadece etkileşim doğrulanır: doğru vendor metodu, aynı argümanlar, tek çağrı.
+    # Dönüş değeri burada kontrol edilmez (mock'a verdiğimizi geri almak "mock echo" olurdu);
+    # gerçek dönüş davranışını contract testler fake ve gerçek vendor üzerinde doğrular.
     checker.check.assert_called_once_with(180.0, 5.0)
 
 
@@ -107,7 +118,7 @@ def test_adapter_translates_known_vendor_errors(
 
     from app import VendorInputFileValidator
 
-    checker = create_autospec(vendor_lib.InputFileChecker, instance=True)
+    checker = create_autospec(vendor_lib.InputFileChecker, instance=True, spec_set=True)
     checker.check.side_effect = getattr(vendor_lib, vendor_error)("boom")
 
     with pytest.raises(our_error, match="boom"):
@@ -121,7 +132,7 @@ def test_adapter_does_not_hide_programming_errors() -> None:
 
     from app import VendorInputFileValidator
 
-    checker = create_autospec(vendor_lib.InputFileChecker, instance=True)
+    checker = create_autospec(vendor_lib.InputFileChecker, instance=True, spec_set=True)
     checker.check.side_effect = TypeError("bug")
 
     with pytest.raises(TypeError, match="bug"):  # ValidatorError'a ÇEVRİLMEZ

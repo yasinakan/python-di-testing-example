@@ -15,6 +15,7 @@ dev = [
     "hypothesis>=6.150",
     "mypy>=2",
     "ruff>=0.14",
+    "pytest-benchmark>=5.3.1",
 ]
 
 [tool.uv]
@@ -31,10 +32,13 @@ addopts = [
     "--import-mode=importlib",
     "--cov",
     "--cov-report=term-missing",
+    "-m", "not perf and not benchmark",  # sadece elle: -m perf / -m benchmark (README §7.2, §7.4)
 ]
 markers = [
     "integration: gerçek dosya sistemi/süreç kullanan yavaş testler (tests/integration)",
     "prod: sadece prod'da kurulu vendor_lib ister; dev'de importorskip ile atlanır",
+    "perf: cProfile ile darboğaz analizi; normal koşuda hariç, süre assert'i yok",
+    "benchmark: pytest-benchmark ile gerileme ölçümü; normal koşuda hariç, baseline'a göre",
 ]
 
 # ---------------------------------------------------------------- coverage
@@ -62,7 +66,16 @@ ignore_missing_imports = true
 [tool.ruff]
 target-version = "py310"
 line-length = 100
+extend-exclude = ["mutants"]  # mutmut çalışma kopyası
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "SIM", "PT"]
 ignore = ["SIM108"]  # öğretici örnekte açık if/else daha okunur
+
+# ---------------------------------------------------------------- mutmut (mutation testing)
+# Bağımlılık değil, tek seferlik: uv run --with mutmut mutmut run   (README §10.2; Windows'ta WSL)
+[tool.mutmut]
+source_paths = ["input_file_job.py"]
+also_copy = ["app.py", "prod_sim/", "tests/"]
+pytest_add_cli_args = ["--no-cov", "-p", "no:randomly"]
+pytest_add_cli_args_test_selection = ["tests/"]

@@ -8,3 +8,7 @@ __pycache__/
 .ruff_cache/
 .hypothesis/
 htmlcov/
+.perf/
+*.prof
+.benchmarks/
+mutants/

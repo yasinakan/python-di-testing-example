@@ -8,6 +8,7 @@ Sistem seviyesi senaryolar Robot Framework'te; burada sadece kritik yollar var.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,8 @@ from input_file_job import (
     APPROVED,
     EXIT_ABORTED,
     EXIT_ITEMS_FAILED,
+    EXIT_OK,
+    EXIT_USAGE,
     BatchAbortedError,
     InputDirectoryError,
     InputFileJob,
@@ -88,6 +91,7 @@ def test_unreadable_file_is_recorded_and_loop_continues(input_files: Path) -> No
     results = InputFileJob(FakeInputFileValidator()).run([missing, input_files / "01_valid.xml"])
 
     assert [r.outcome for r in results] == [Outcome.FAILED, Outcome.CHANGED]
+    assert results[0].path == str(missing)  # raporda HANGİ dosya olduğu görünmeli
     assert results[0].detail.startswith("FileNotFoundError")
 
 
@@ -142,6 +146,36 @@ def test_cli_exits_3_when_directory_missing(
 ) -> None:
     assert run_cli(tmp_path / "yok", InputFileJob(FakeInputFileValidator())) == EXIT_ABORTED
     assert "input directory not found" in capsys.readouterr().err
+
+
+# ================================================================ Robot sözleşmesi
+# Robot Framework sistem testleri SADECE çıkış koduna ve stdout raporunun biçimine dayanır.
+# Bunlar değişirse Robot testleri kırılır: değiştirmek bilinçli bir karar olmalı (README §12).
+REPORT_LINE = re.compile(r"(CHANGED|UNCHANGED|FAILED)\t[^\t]+\t[^\t]*")
+TOTAL_LINE = re.compile(r"TOTAL\tchanged=\d+\tunchanged=\d+\tfailed=\d+")
+
+
+def test_contract_exit_code_values_are_fixed() -> None:
+    assert (EXIT_OK, EXIT_ITEMS_FAILED, EXIT_USAGE, EXIT_ABORTED) == (0, 1, 2, 3)
+
+
+def test_contract_report_format(input_files: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    validator = FakeInputFileValidator(answers={(150.0, 7.0): ValidatorError("license expired")})
+    run_cli(input_files, InputFileJob(validator))
+
+    *lines, total = capsys.readouterr().out.splitlines()
+
+    assert all(REPORT_LINE.fullmatch(line) for line in lines), lines
+    assert TOTAL_LINE.fullmatch(total)
+
+
+def test_cli_exits_0_when_nothing_failed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "a.xml").write_text(input_file_xml(), encoding="utf-8")
+
+    assert run_cli(tmp_path, InputFileJob(FakeInputFileValidator())) == EXIT_OK
+    assert capsys.readouterr().out.endswith("TOTAL\tchanged=1\tunchanged=0\tfailed=0\n")
 
 
 # ================================================================ prod: gerçek kütüphane

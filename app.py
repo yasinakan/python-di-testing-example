@@ -11,6 +11,7 @@ Dev'de prod'u simüle etmek için: PYTHONPATH=prod_sim (README'ye bakın).
 
 from __future__ import annotations
 
+import logging
 import sys
 from pathlib import Path
 
@@ -59,5 +60,11 @@ def main(argv: list[str]) -> int:
     return run_cli(Path(argv[0]), create_job())
 
 
+LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s %(message)s"
+
+
 if __name__ == "__main__":
+    # Logging yapılandırması SADECE giriş noktasında; kütüphane kodu (input_file_job) sadece
+    # logger.info/... çağırır. Log stderr'e gider, stdout'taki rapor temiz kalır.
+    logging.basicConfig(level=logging.INFO, format=LOG_FORMAT)
     raise SystemExit(main(sys.argv[1:]))
